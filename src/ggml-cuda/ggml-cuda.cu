@@ -97,6 +97,18 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#include <cstring>
+#endif
+
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
 #define GGML_LOG_WARN_ONCE(str) \
@@ -6644,6 +6656,124 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 }
 #endif // defined(__linux__)
 
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, size_t * budget_out) {
+    if (physical_device < 0 || physical_device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+
+    struct DxgiAdapterEntry {
+        bool initialized = false;
+        IDXGIAdapter3 * adapter = nullptr;
+        UINT node_index = 0;
+    };
+
+    static std::mutex dxgi_mutex;
+    static std::array<DxgiAdapterEntry, GGML_CUDA_MAX_DEVICES> entries;
+
+    std::lock_guard<std::mutex> lock(dxgi_mutex);
+    DxgiAdapterEntry & entry = entries[physical_device];
+
+    if (!entry.initialized) {
+        entry.initialized = true;
+
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, physical_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+
+        using CreateDXGIFactory1Fn = HRESULT(WINAPI *)(REFIID, void **);
+        static HMODULE dxgi_module = LoadLibraryA("dxgi.dll");
+        static CreateDXGIFactory1Fn create_factory_fn = dxgi_module
+            ? reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi_module, "CreateDXGIFactory1"))
+            : nullptr;
+
+        if (create_factory_fn == nullptr) {
+            return false;
+        }
+
+        IDXGIFactory1 * factory = nullptr;
+        if (FAILED(create_factory_fn(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(&factory))) || factory == nullptr) {
+            return false;
+        }
+
+        UINT node_index = 0;
+        if (prop.luidDeviceNodeMask != 0) {
+            while (((prop.luidDeviceNodeMask >> node_index) & 1u) == 0u) {
+                ++node_index;
+            }
+        }
+
+        LUID target_luid{};
+        std::memcpy(&target_luid, prop.luid, sizeof(target_luid));
+        const bool has_luid = target_luid.LowPart != 0 || target_luid.HighPart != 0;
+
+        IDXGIAdapter1 * fallback_adapter = nullptr;
+        for (UINT i = 0;; ++i) {
+            IDXGIAdapter1 * adapter1 = nullptr;
+            if (factory->EnumAdapters1(i, &adapter1) == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            if (adapter1 == nullptr) {
+                continue;
+            }
+
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter1->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                if (has_luid) {
+                    if (desc.AdapterLuid.LowPart == target_luid.LowPart &&
+                        desc.AdapterLuid.HighPart == target_luid.HighPart) {
+                        IDXGIAdapter3 * adapter3 = nullptr;
+                        if (SUCCEEDED(adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3))) && adapter3 != nullptr) {
+                            entry.adapter = adapter3;
+                            entry.node_index = node_index;
+                        }
+                        adapter1->Release();
+                        break;
+                    }
+                } else if (fallback_adapter == nullptr) {
+                    char utf8_desc[256] = {};
+                    const int len = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8_desc, sizeof(utf8_desc), nullptr, nullptr);
+                    if (len > 0 && std::strcmp(utf8_desc, prop.name) == 0) {
+                        fallback_adapter = adapter1;
+                        continue;
+                    }
+                }
+            }
+            adapter1->Release();
+        }
+
+        if (entry.adapter == nullptr && fallback_adapter != nullptr) {
+            IDXGIAdapter3 * adapter3 = nullptr;
+            if (SUCCEEDED(fallback_adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3))) && adapter3 != nullptr) {
+                entry.adapter = adapter3;
+                entry.node_index = node_index;
+            }
+        }
+        if (fallback_adapter != nullptr) {
+            fallback_adapter->Release();
+        }
+        factory->Release();
+    }
+
+    if (entry.adapter == nullptr) {
+        return false;
+    }
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO mem_info{};
+    if (FAILED(entry.adapter->QueryVideoMemoryInfo(entry.node_index, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem_info)) || mem_info.Budget == 0) {
+        return false;
+    }
+
+    *budget_out = static_cast<size_t>(mem_info.Budget);
+    *free_out = mem_info.Budget > mem_info.CurrentUsage
+        ? static_cast<size_t>(mem_info.Budget - mem_info.CurrentUsage)
+        : 0;
+    return true;
+}
+#endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
+
 static void ggml_backend_cuda_get_buffer_cache_memory(ggml_backend_dev_t dev, size_t * free, size_t * total, size_t * cached) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     auto & pool = ggml_cuda_reusable_buffer_pool(ctx->device);
@@ -6682,6 +6812,20 @@ static void ggml_backend_cuda_get_buffer_cache_memory(ggml_backend_dev_t dev, si
         }
     }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
+
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+    {
+        size_t dxgi_free = 0;
+        size_t dxgi_budget = 0;
+        if (ggml_cuda_dxgi_get_memory(ggml_cuda_get_physical_device(ctx->device), &dxgi_free, &dxgi_budget)) {
+            *total = std::min(*total, dxgi_budget);
+            *free  = std::min(*free,  dxgi_free);
+            if (*free > *total) {
+                *free = *total;
+            }
+        }
+    }
+#endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
 
     if (cached == nullptr && *free < *total) {
         *free += std::min(pool.bytes, *total - *free);
