@@ -419,6 +419,23 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
+static size_t ggml_vbuffer_chunk_alloc_size(ggml_backend_buffer_type_t buft, size_t size, size_t max_chunk_size, enum ggml_backend_buffer_usage usage) {
+    if (usage != GGML_BACKEND_BUFFER_USAGE_COMPUTE || ggml_backend_buft_is_host(buft) || size < 64ULL * 1024 * 1024) {
+        return size;
+    }
+    // Quantize large device compute buffers to 32 MiB so minor step-to-step graph
+    // growth reuses the existing VRAM workspace instead of reallocating multi-GiB buffers.
+    const size_t quantum = 32ULL * 1024 * 1024;
+    if (size > SIZE_MAX - (quantum - 1)) {
+        return size;
+    }
+    const size_t rounded = ((size + quantum - 1) / quantum) * quantum;
+    if (max_chunk_size > 0 && rounded > max_chunk_size) {
+        return size;
+    }
+    return rounded;
+}
+
 static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
@@ -426,7 +443,7 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+        size_t chunk_size = ggml_vbuffer_chunk_alloc_size(buft, talloc->chunks[n]->max_size, talloc->max_chunk_size, usage);
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -988,7 +1005,7 @@ void ggml_gallocr_reserve_n_size(
     for (int i = 0; i < galloc->n_buffers; i++) {
         sizes[i] = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
+            sizes[i] += ggml_vbuffer_chunk_alloc_size(galloc->bufts[i], galloc->buf_tallocs[i]->chunks[c]->max_size, galloc->buf_tallocs[i]->max_chunk_size, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
         }
     }
 }
