@@ -491,6 +491,16 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         GGML_ASSERT(pool_size == 0);
     }
 
+    size_t cached_bytes() const {
+        size_t total = 0;
+        for (int i = 0; i < MAX_BUFFERS; ++i) {
+            if (buffer_pool[i].ptr != nullptr) {
+                total += buffer_pool[i].size;
+            }
+        }
+        return total;
+    }
+
     void clear_pool() {
         ggml_cuda_set_device(device);
         for (int i = 0; i < MAX_BUFFERS; ++i) {
@@ -502,6 +512,16 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 b.size = 0;
             }
         }
+    }
+
+    void clear() override {
+        if (cached_bytes() == 0) {
+            return;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        clear_pool();
+        invalidate_cuda_graphs();
     }
 
     // captured CUDA graphs can still use freed buffers, so they must be captured again
@@ -3438,6 +3458,13 @@ void ggml_backend_cuda_clear_buffer_cache(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_cuda(backend));
     auto * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_clear_reusable_buffers(ctx->device);
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            if (ctx->pools[d][s] != nullptr) {
+                ctx->pools[d][s]->clear();
+            }
+        }
+    }
 }
 
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
