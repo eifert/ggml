@@ -211,6 +211,7 @@ static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, si
 static bool ggml_cuda_dxgi_query_usage(int physical_device, size_t * local_used, size_t * local_budget, size_t * nonlocal_used, size_t * nonlocal_budget);
 static size_t ggml_cuda_dxgi_nonlocal_used(int device);
 static void ggml_cuda_dxgi_log_spillover(int device, const char * tag, size_t req_bytes, size_t nonlocal_before);
+static void ggml_cuda_dxgi_log_snapshot(int device, const char * tag);
 #endif
 
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
@@ -5890,7 +5891,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         int device;
         size_t nonlocal_before;
         explicit DxgiSpilloverGuard(int dev)
-            : device(dev), nonlocal_before(ggml_cuda_dxgi_nonlocal_used(dev)) {}
+            : device(dev), nonlocal_before(ggml_cuda_dxgi_nonlocal_used(dev)) {
+            ggml_cuda_dxgi_log_snapshot(dev, "graph_compute_start");
+        }
         ~DxgiSpilloverGuard() {
             ggml_cuda_dxgi_log_spillover(device, "graph_compute", 0, nonlocal_before);
         }
@@ -6908,6 +6911,21 @@ static void ggml_cuda_dxgi_log_spillover(int device, const char * tag, size_t re
         GGML_LOG_WARN(GGML_CUDA_NAME "[%d] WDDM shared-mem growth (%s, req=%.2f MiB): shared %.2f -> %.2f MiB (+%.2f MiB), dedicated %.2f / %.2f MiB (free %.2f MiB)\n",
                       device, tag, req_bytes / 1024.0 / 1024.0,
                       nonlocal_before / 1024.0 / 1024.0, nonlocal_used / 1024.0 / 1024.0, delta / 1024.0 / 1024.0,
+                      local_used / 1024.0 / 1024.0, local_budget / 1024.0 / 1024.0, local_free / 1024.0 / 1024.0);
+    }
+}
+
+static void ggml_cuda_dxgi_log_snapshot(int device, const char * tag) {
+    size_t local_used = 0, local_budget = 0, nonlocal_used = 0, nonlocal_budget = 0;
+    if (!ggml_cuda_dxgi_query_usage(ggml_cuda_get_physical_device(device), &local_used, &local_budget, &nonlocal_used, &nonlocal_budget)) {
+        return;
+    }
+    constexpr size_t threshold = 256ULL * 1024 * 1024;
+    if (nonlocal_used >= threshold) {
+        const size_t local_free = local_budget > local_used ? (local_budget - local_used) : 0;
+        GGML_LOG_WARN(GGML_CUDA_NAME "[%d] WDDM shared-mem snapshot (%s): shared %.2f / %.2f MiB, dedicated %.2f / %.2f MiB (free %.2f MiB)\n",
+                      device, tag,
+                      nonlocal_used / 1024.0 / 1024.0, nonlocal_budget / 1024.0 / 1024.0,
                       local_used / 1024.0 / 1024.0, local_budget / 1024.0 / 1024.0, local_free / 1024.0 / 1024.0);
     }
 }
