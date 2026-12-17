@@ -206,6 +206,9 @@ static int ggml_cuda_op_offload_min_batch() {
 
 static bool ggml_cuda_reuse_buffers_enabled(int device);
 static void ggml_cuda_clear_reusable_buffers(int device);
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, size_t * budget_out);
+#endif
 
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
@@ -467,6 +470,27 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+static bool ggml_cuda_get_free_dedicated_vram(int device, size_t * free_bytes, size_t * total_bytes) {
+    ggml_cuda_set_device(device);
+    cudaError_t err = cudaMemGetInfo(free_bytes, total_bytes);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+    size_t dxgi_free = 0;
+    size_t dxgi_budget = 0;
+    if (ggml_cuda_dxgi_get_memory(ggml_cuda_get_physical_device(device), &dxgi_free, &dxgi_budget)) {
+        *total_bytes = std::min(*total_bytes, dxgi_budget);
+        *free_bytes  = std::min(*free_bytes,  dxgi_free);
+        if (*free_bytes > *total_bytes) {
+            *free_bytes = *total_bytes;
+        }
+    }
+#endif
+    return true;
+}
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -580,6 +604,22 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
+        const size_t idle_bytes = cached_bytes();
+        if (idle_bytes > 0 || ggml_cuda_reuse_buffers_enabled(device)) {
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (ggml_cuda_get_free_dedicated_vram(device, &free_bytes, &total_bytes) &&
+                (look_ahead_size > free_bytes || free_bytes - look_ahead_size < 256ULL * 1024 * 1024)) {
+                ggml_cuda_clear_reusable_buffers(device);
+                if (idle_bytes > 0) {
+                    GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: flushing %.2f MiB of cached buffers before %.2f MiB alloc (%.2f MiB free dedicated VRAM)\n",
+                                   device, idle_bytes / 1024.0 / 1024.0, look_ahead_size / 1024.0 / 1024.0, free_bytes / 1024.0 / 1024.0);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    clear_pool();
+                    invalidate_cuda_graphs();
+                }
+            }
+        }
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
@@ -1037,9 +1077,10 @@ static void * ggml_cuda_take_reusable_buffer(int device, size_t size, bool cache
         }
     }
     if (!cache_only) {
-        size_t free_bytes, total_bytes;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        if (size > free_bytes || free_bytes - size < 256ULL * 1024 * 1024) pool.trim(0);
+        size_t free_bytes = 0, total_bytes = 0;
+        if (ggml_cuda_get_free_dedicated_vram(device, &free_bytes, &total_bytes)) {
+            if (size > free_bytes || free_bytes - size < 256ULL * 1024 * 1024) pool.trim(0);
+        }
     }
     return nullptr;
 }
