@@ -208,6 +208,9 @@ static bool ggml_cuda_reuse_buffers_enabled(int device);
 static void ggml_cuda_clear_reusable_buffers(int device);
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
 static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, size_t * budget_out);
+static bool ggml_cuda_dxgi_query_usage(int physical_device, size_t * local_used, size_t * local_budget, size_t * nonlocal_used, size_t * nonlocal_budget);
+static size_t ggml_cuda_dxgi_nonlocal_used(int device);
+static void ggml_cuda_dxgi_log_spillover(int device, const char * tag, size_t req_bytes, size_t nonlocal_before);
 #endif
 
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
@@ -620,6 +623,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 }
             }
         }
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+        const size_t nonlocal_before = ggml_cuda_dxgi_nonlocal_used(device);
+#endif
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
@@ -635,6 +641,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             }
         }
         CUDA_CHECK(err);
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+        ggml_cuda_dxgi_log_spillover(device, "pool_leg", look_ahead_size, nonlocal_before);
+#endif
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
 #ifdef DEBUG_CUDA_MALLOC
@@ -1375,6 +1384,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_alloc_buffer(ggml_backend_buffer_
     }
     const bool reusable = size <= ggml_cuda_reusable_buffers::default_limit &&
         (dev_ptr != nullptr || ggml_cuda_reuse_buffers_enabled(buft_ctx->device));
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+    const bool did_alloc = dev_ptr == nullptr && size > 0;
+    const size_t nonlocal_before = did_alloc ? ggml_cuda_dxgi_nonlocal_used(buft_ctx->device) : 0;
+#endif
     cudaError_t err = dev_ptr != nullptr ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
@@ -1382,6 +1395,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_alloc_buffer(ggml_backend_buffer_
         GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
         return nullptr;
     }
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+    if (did_alloc) {
+        ggml_cuda_dxgi_log_spillover(buft_ctx->device, "alloc_buffer", size, nonlocal_before);
+    }
+#endif
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
     if (reusable) ctx->reusable_size = size;
@@ -5867,6 +5885,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     }
 
+#if defined(_WIN32) && !defined(GGML_USE_MUSA)
+    struct DxgiSpilloverGuard {
+        int device;
+        size_t nonlocal_before;
+        explicit DxgiSpilloverGuard(int dev)
+            : device(dev), nonlocal_before(ggml_cuda_dxgi_nonlocal_used(dev)) {}
+        ~DxgiSpilloverGuard() {
+            ggml_cuda_dxgi_log_spillover(device, "graph_compute", 0, nonlocal_before);
+        }
+    } dxgi_spillover_guard(cuda_ctx->device);
+#endif
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -6725,7 +6755,7 @@ static bool ggml_backend_cuda_get_available_uma_memory(long * available_memory_k
 #endif // defined(__linux__)
 
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
-static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, size_t * budget_out) {
+static bool ggml_cuda_dxgi_query_usage(int physical_device, size_t * local_used, size_t * local_budget, size_t * nonlocal_used, size_t * nonlocal_budget) {
     if (physical_device < 0 || physical_device >= GGML_CUDA_MAX_DEVICES) {
         return false;
     }
@@ -6829,16 +6859,57 @@ static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, si
         return false;
     }
 
-    DXGI_QUERY_VIDEO_MEMORY_INFO mem_info{};
-    if (FAILED(entry.adapter->QueryVideoMemoryInfo(entry.node_index, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem_info)) || mem_info.Budget == 0) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO local_info{};
+    if (FAILED(entry.adapter->QueryVideoMemoryInfo(entry.node_index, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_info)) || local_info.Budget == 0) {
         return false;
     }
 
-    *budget_out = static_cast<size_t>(mem_info.Budget);
-    *free_out = mem_info.Budget > mem_info.CurrentUsage
-        ? static_cast<size_t>(mem_info.Budget - mem_info.CurrentUsage)
-        : 0;
+    *local_used   = static_cast<size_t>(local_info.CurrentUsage);
+    *local_budget = static_cast<size_t>(local_info.Budget);
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info{};
+    if (SUCCEEDED(entry.adapter->QueryVideoMemoryInfo(entry.node_index, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal_info))) {
+        *nonlocal_used   = static_cast<size_t>(nonlocal_info.CurrentUsage);
+        *nonlocal_budget = static_cast<size_t>(nonlocal_info.Budget);
+    } else {
+        *nonlocal_used   = 0;
+        *nonlocal_budget = 0;
+    }
     return true;
+}
+
+static bool ggml_cuda_dxgi_get_memory(int physical_device, size_t * free_out, size_t * budget_out) {
+    size_t local_used = 0, local_budget = 0, nonlocal_used = 0, nonlocal_budget = 0;
+    if (!ggml_cuda_dxgi_query_usage(physical_device, &local_used, &local_budget, &nonlocal_used, &nonlocal_budget)) {
+        return false;
+    }
+    *budget_out = local_budget;
+    *free_out   = local_budget > local_used ? (local_budget - local_used) : 0;
+    return true;
+}
+
+static size_t ggml_cuda_dxgi_nonlocal_used(int device) {
+    size_t local_used = 0, local_budget = 0, nonlocal_used = 0, nonlocal_budget = 0;
+    if (!ggml_cuda_dxgi_query_usage(ggml_cuda_get_physical_device(device), &local_used, &local_budget, &nonlocal_used, &nonlocal_budget)) {
+        return 0;
+    }
+    return nonlocal_used;
+}
+
+static void ggml_cuda_dxgi_log_spillover(int device, const char * tag, size_t req_bytes, size_t nonlocal_before) {
+    size_t local_used = 0, local_budget = 0, nonlocal_used = 0, nonlocal_budget = 0;
+    if (!ggml_cuda_dxgi_query_usage(ggml_cuda_get_physical_device(device), &local_used, &local_budget, &nonlocal_used, &nonlocal_budget)) {
+        return;
+    }
+    const size_t delta = nonlocal_used > nonlocal_before ? (nonlocal_used - nonlocal_before) : 0;
+    constexpr size_t threshold = 16ULL * 1024 * 1024;
+    if (delta >= threshold) {
+        const size_t local_free = local_budget > local_used ? (local_budget - local_used) : 0;
+        GGML_LOG_WARN(GGML_CUDA_NAME "[%d] WDDM shared-mem growth (%s, req=%.2f MiB): shared %.2f -> %.2f MiB (+%.2f MiB), dedicated %.2f / %.2f MiB (free %.2f MiB)\n",
+                      device, tag, req_bytes / 1024.0 / 1024.0,
+                      nonlocal_before / 1024.0 / 1024.0, nonlocal_used / 1024.0 / 1024.0, delta / 1024.0 / 1024.0,
+                      local_used / 1024.0 / 1024.0, local_budget / 1024.0 / 1024.0, local_free / 1024.0 / 1024.0);
+    }
 }
 #endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
 
