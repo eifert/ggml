@@ -213,6 +213,206 @@ static size_t ggml_cuda_dxgi_nonlocal_used(int device);
 static void ggml_cuda_dxgi_log_spillover(int device, const char * tag, size_t req_bytes, size_t nonlocal_before);
 static void ggml_cuda_dxgi_log_snapshot(int device, const char * tag);
 #endif
+static bool ggml_cuda_get_free_dedicated_vram(int device, size_t * free_bytes, size_t * total_bytes);
+
+struct ggml_cuda_vram_arena {
+    struct block {
+        size_t offset;
+        size_t size;
+    };
+    static constexpr size_t ALIGNMENT = 256;
+
+    std::mutex mutex;
+    void * base = nullptr;
+    size_t total_size = 0;
+    size_t used_size = 0;
+    std::vector<block> free_list;
+    std::unordered_map<void *, size_t> allocations;
+    int physical_device = -1;
+    bool destroyed = false;
+
+    ~ggml_cuda_vram_arena() {
+        std::lock_guard<std::mutex> lock(mutex);
+        destroyed = true;
+        if (base != nullptr && physical_device >= 0 && cudaSetDevice(physical_device) == cudaSuccess) {
+            cudaFree(base);
+        }
+        base = nullptr;
+        total_size = 0;
+        used_size = 0;
+        free_list.clear();
+        allocations.clear();
+    }
+
+    bool active() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return base != nullptr;
+    }
+
+    bool init(int device, size_t requested_bytes) {
+        if (const char * env = std::getenv("GGML_CUDA_ARENA_MIB")) {
+            char * end = nullptr;
+            const long long mib = std::strtoll(env, &end, 10);
+            if (end != env && mib <= 0) {
+                GGML_LOG_INFO(GGML_CUDA_NAME "[%d]: VRAM arena disabled via GGML_CUDA_ARENA_MIB=%s\n", device, env);
+                return false;
+            }
+            if (end != env && mib > 0) {
+                requested_bytes = static_cast<size_t>(mib) * 1024ULL * 1024ULL;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (base != nullptr) {
+                return true;
+            }
+        }
+        if (requested_bytes == 0 || ggml_cuda_unified_memory_enabled()) {
+            return false;
+        }
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (!ggml_cuda_get_free_dedicated_vram(device, &free_bytes, &total_bytes)) {
+            return false;
+        }
+        const size_t headroom = 256ULL * 1024 * 1024;
+        const size_t max_safe = free_bytes > headroom ? free_bytes - headroom : 0;
+        size_t size = std::min(requested_bytes, max_safe);
+        size = (size / (1024ULL * 1024ULL)) * (1024ULL * 1024ULL);
+        if (size < 64ULL * 1024 * 1024) {
+            return false;
+        }
+
+        ggml_cuda_set_device(device);
+        void * ptr = nullptr;
+        cudaError_t err = cudaMalloc(&ptr, size);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            GGML_LOG_WARN(GGML_CUDA_NAME "[%d]: failed to pre-allocate %.2f MiB VRAM arena: %s\n",
+                          device, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex);
+        if (base != nullptr) {
+            cudaFree(ptr);
+            return true;
+        }
+        base = ptr;
+        total_size = size;
+        used_size = 0;
+        physical_device = ggml_cuda_get_physical_device(device);
+        free_list.clear();
+        free_list.push_back({0, size});
+        allocations.clear();
+        GGML_LOG_INFO(GGML_CUDA_NAME "[%d]: initialized VRAM arena: %.2f MiB (requested %.2f MiB)\n",
+                      device, size / 1024.0 / 1024.0, requested_bytes / 1024.0 / 1024.0);
+        return true;
+    }
+
+    void * alloc(size_t size) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (base == nullptr) {
+            return nullptr;
+        }
+        const size_t aligned = std::max<size_t>(ALIGNMENT, ALIGNMENT * ((size + ALIGNMENT - 1) / ALIGNMENT));
+        size_t best_idx = SIZE_MAX;
+        size_t best_size = SIZE_MAX;
+        for (size_t i = 0; i < free_list.size(); ++i) {
+            if (free_list[i].size >= aligned && free_list[i].size < best_size) {
+                best_size = free_list[i].size;
+                best_idx = i;
+                if (best_size == aligned) {
+                    break;
+                }
+            }
+        }
+        if (best_idx == SIZE_MAX) {
+            return nullptr;
+        }
+        const size_t offset = free_list[best_idx].offset;
+        if (free_list[best_idx].size == aligned) {
+            free_list.erase(free_list.begin() + best_idx);
+        } else {
+            free_list[best_idx].offset += aligned;
+            free_list[best_idx].size -= aligned;
+        }
+        void * ptr = static_cast<char *>(base) + offset;
+        allocations[ptr] = aligned;
+        used_size += aligned;
+        return ptr;
+    }
+
+    bool contains(void * ptr) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return base != nullptr && allocations.find(ptr) != allocations.end();
+    }
+
+    bool free(void * ptr) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (destroyed) {
+            return true;
+        }
+        if (base == nullptr) {
+            return false;
+        }
+        auto it = allocations.find(ptr);
+        if (it == allocations.end()) {
+            return false;
+        }
+        const size_t offset = static_cast<size_t>(static_cast<char *>(ptr) - static_cast<char *>(base));
+        const size_t size = it->second;
+        allocations.erase(it);
+        used_size -= size;
+
+        auto pos = std::lower_bound(free_list.begin(), free_list.end(), offset,
+                                    [](const block & b, size_t off) { return b.offset < off; });
+        const size_t idx = static_cast<size_t>(pos - free_list.begin());
+        free_list.insert(pos, {offset, size});
+
+        if (idx + 1 < free_list.size() && free_list[idx].offset + free_list[idx].size == free_list[idx + 1].offset) {
+            free_list[idx].size += free_list[idx + 1].size;
+            free_list.erase(free_list.begin() + idx + 1);
+        }
+        if (idx > 0 && free_list[idx - 1].offset + free_list[idx - 1].size == free_list[idx].offset) {
+            free_list[idx - 1].size += free_list[idx].size;
+            free_list.erase(free_list.begin() + idx);
+        }
+        return true;
+    }
+
+    bool query_memory(size_t * free_out, size_t * total_out, size_t * largest_free_out) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (base == nullptr) {
+            return false;
+        }
+        *total_out = total_size;
+        *free_out = total_size - used_size;
+        if (largest_free_out != nullptr) {
+            size_t largest = 0;
+            for (const auto & b : free_list) {
+                largest = std::max(largest, b.size);
+            }
+            *largest_free_out = largest;
+        }
+        return true;
+    }
+};
+
+static ggml_cuda_vram_arena & ggml_cuda_arena_pool(int device) {
+    static ggml_cuda_vram_arena arenas[GGML_CUDA_MAX_DEVICES];
+    return arenas[device];
+}
+
+static cudaError_t ggml_cuda_device_free(void * ptr, int device) {
+    if (ptr == nullptr) {
+        return cudaSuccess;
+    }
+    if (ggml_cuda_arena_pool(device).free(ptr)) {
+        return cudaSuccess;
+    }
+    return cudaFree(ptr);
+}
 
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
@@ -238,6 +438,18 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
             err = cudaMalloc(ptr, size);
         }
 #endif // defined(GGML_USE_HIP)
+    } else if (ggml_cuda_arena_pool(device).active()) {
+        void * p = ggml_cuda_arena_pool(device).alloc(size);
+        if (p == nullptr && ggml_cuda_reuse_buffers_enabled(device)) {
+            ggml_cuda_clear_reusable_buffers(device);
+            p = ggml_cuda_arena_pool(device).alloc(size);
+        }
+        if (p != nullptr) {
+            *ptr = p;
+            return cudaSuccess;
+        }
+        *ptr = nullptr;
+        return cudaErrorMemoryAllocation;
     } else {
         err = cudaMalloc(ptr, size);
         if (err == cudaErrorMemoryAllocation && ggml_cuda_reuse_buffers_enabled(device)) {
@@ -475,6 +687,12 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // #define DEBUG_CUDA_MALLOC
 
 static bool ggml_cuda_get_free_dedicated_vram(int device, size_t * free_bytes, size_t * total_bytes) {
+    size_t arena_free = 0, arena_total = 0, largest_free = 0;
+    if (ggml_cuda_arena_pool(device).query_memory(&arena_free, &arena_total, &largest_free)) {
+        *free_bytes  = largest_free;
+        *total_bytes = arena_total;
+        return true;
+    }
     ggml_cuda_set_device(device);
     cudaError_t err = cudaMemGetInfo(free_bytes, total_bytes);
     if (err != cudaSuccess) {
@@ -534,7 +752,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
-                CUDA_CHECK(cudaFree(b.ptr));
+                CUDA_CHECK(ggml_cuda_device_free(b.ptr, device));
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
@@ -625,7 +843,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             }
         }
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
-        const size_t nonlocal_before = ggml_cuda_dxgi_nonlocal_used(device);
+        const bool arena_active = ggml_cuda_arena_pool(device).active();
+        const size_t nonlocal_before = arena_active ? 0 : ggml_cuda_dxgi_nonlocal_used(device);
 #endif
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
@@ -643,7 +862,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         CUDA_CHECK(err);
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
-        ggml_cuda_dxgi_log_spillover(device, "pool_leg", look_ahead_size, nonlocal_before);
+        if (!arena_active) {
+            ggml_cuda_dxgi_log_spillover(device, "pool_leg", look_ahead_size, nonlocal_before);
+        }
 #endif
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
@@ -665,7 +886,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
+        CUDA_CHECK(ggml_cuda_device_free(ptr, device));
         pool_size -= size;
         invalidate_cuda_graphs();
     }
@@ -863,7 +1084,7 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
 
     void free(void * ptr, size_t size) override {
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
+        CUDA_CHECK(ggml_cuda_device_free(ptr, device));
         pool_size -= size;
     }
 };
@@ -1045,17 +1266,28 @@ struct ggml_cuda_reusable_buffers {
     size_t bytes = 0;
     size_t limit = default_limit;
     size_t backend_count = 0;
+    int device_id = -1;
     int physical_device = -1;
     bool enabled = false;
     ~ggml_cuda_reusable_buffers() {
         if (physical_device >= 0 && cudaSetDevice(physical_device) == cudaSuccess) {
-            for (const auto & entry : entries) cudaFree(entry.ptr);
+            for (const auto & entry : entries) {
+                if (device_id >= 0) {
+                    ggml_cuda_device_free(entry.ptr, device_id);
+                } else {
+                    cudaFree(entry.ptr);
+                }
+            }
         }
     }
     void trim(size_t target) {
         auto it = entries.begin();
         while (bytes > target) {
-            CUDA_CHECK(cudaFree(it->ptr));
+            if (device_id >= 0) {
+                CUDA_CHECK(ggml_cuda_device_free(it->ptr, device_id));
+            } else {
+                CUDA_CHECK(cudaFree(it->ptr));
+            }
             bytes -= it->size;
             ++it;
         }
@@ -1077,6 +1309,7 @@ static void * ggml_cuda_take_reusable_buffer(int device, size_t size, bool cache
     if (!pool.enabled) {
         return nullptr;
     }
+    pool.device_id = device;
     pool.physical_device = ggml_cuda_get_physical_device(device);
     for (auto it = pool.entries.begin(); it != pool.entries.end(); ++it) {
         if (it->size == size) {
@@ -1098,6 +1331,7 @@ static void ggml_cuda_clear_reusable_buffers(int device) {
     ggml_cuda_set_device(device);
     auto & pool = ggml_cuda_reusable_buffer_pool(device);
     std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.device_id = device;
     pool.trim(0);
 }
 static void ggml_cuda_return_reusable_buffer(int device, void * ptr, size_t size) {
@@ -1105,9 +1339,10 @@ static void ggml_cuda_return_reusable_buffer(int device, void * ptr, size_t size
     CUDA_CHECK(cudaDeviceSynchronize());
     auto & pool = ggml_cuda_reusable_buffer_pool(device);
     std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.device_id = device;
     // Buffers allocated while enabled may be returned after the cache is disabled.
     if (!pool.enabled || size > pool.limit) {
-        CUDA_CHECK(cudaFree(ptr));
+        CUDA_CHECK(ggml_cuda_device_free(ptr, device));
         return;
     }
     pool.trim(pool.limit - size);
@@ -1129,6 +1364,12 @@ struct ggml_backend_cuda_buffer_context {
     ~ggml_backend_cuda_buffer_context() {
         if (reusable_size != 0) {
             ggml_cuda_return_reusable_buffer(device, dev_ptr, reusable_size);
+            return;
+        }
+        if (ggml_cuda_arena_pool(device).contains(dev_ptr)) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(ggml_cuda_device_free(dev_ptr, device));
             return;
         }
         CUDA_CHECK(cudaFree(dev_ptr));
@@ -1386,7 +1627,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_alloc_buffer(ggml_backend_buffer_
     const bool reusable = size <= ggml_cuda_reusable_buffers::default_limit &&
         (dev_ptr != nullptr || ggml_cuda_reuse_buffers_enabled(buft_ctx->device));
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
-    const bool did_alloc = dev_ptr == nullptr && size > 0;
+    const bool did_alloc = dev_ptr == nullptr && size > 0 && !ggml_cuda_arena_pool(buft_ctx->device).active();
     const size_t nonlocal_before = did_alloc ? ggml_cuda_dxgi_nonlocal_used(buft_ctx->device) : 0;
 #endif
     cudaError_t err = dev_ptr != nullptr ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
@@ -6938,51 +7179,57 @@ static void ggml_backend_cuda_get_buffer_cache_memory(ggml_backend_dev_t dev, si
     if (cached != nullptr) {
         *cached = pool.bytes;
     }
-    ggml_cuda_set_device(ctx->device);
-    cudaError_t err = cudaMemGetInfo(free, total);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        GGML_LOG_WARN("%s: cudaMemGetInfo failed (%s), returning 0/0\n", __func__, cudaGetErrorString(err));
-        *free = 0;
-        *total = 0;
-        return;
-    }
+    size_t arena_free = 0, arena_total = 0;
+    if (ggml_cuda_arena_pool(ctx->device).query_memory(&arena_free, &arena_total, nullptr)) {
+        *free  = arena_free;
+        *total = arena_total;
+    } else {
+        ggml_cuda_set_device(ctx->device);
+        cudaError_t err = cudaMemGetInfo(free, total);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            GGML_LOG_WARN("%s: cudaMemGetInfo failed (%s), returning 0/0\n", __func__, cudaGetErrorString(err));
+            *free = 0;
+            *total = 0;
+            return;
+        }
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
-    // Check if this is a UMA (Unified Memory Architecture) system
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
+        // Check if this is a UMA (Unified Memory Architecture) system
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
 
-    // Check if UMA is explicitly enabled via environment variable
-    bool is_uma = prop.integrated > 0 || ggml_cuda_unified_memory_enabled();
+        // Check if UMA is explicitly enabled via environment variable
+        bool is_uma = prop.integrated > 0 || ggml_cuda_unified_memory_enabled();
 
-    if (is_uma) {
-        // For UMA systems (like DGX Spark), use system memory info
-        long available_memory_kb = 0;
-        long free_swap_kb = 0;
+        if (is_uma) {
+            // For UMA systems (like DGX Spark), use system memory info
+            long available_memory_kb = 0;
+            long free_swap_kb = 0;
 
-        if (ggml_backend_cuda_get_available_uma_memory(&available_memory_kb, &free_swap_kb) && available_memory_kb > 0) {
-            *free = (size_t)available_memory_kb * 1024;
-        } else {
-            GGML_LOG_ERROR("%s: /proc/meminfo reading failed, using cudaMemGetInfo\n", __func__);
+            if (ggml_backend_cuda_get_available_uma_memory(&available_memory_kb, &free_swap_kb) && available_memory_kb > 0) {
+                *free = (size_t)available_memory_kb * 1024;
+            } else {
+                GGML_LOG_ERROR("%s: /proc/meminfo reading failed, using cudaMemGetInfo\n", __func__);
+            }
         }
-    }
 #endif // defined(__linux__) && !defined(GGML_USE_HIP)
 
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
-    {
-        size_t dxgi_free = 0;
-        size_t dxgi_budget = 0;
-        if (ggml_cuda_dxgi_get_memory(ggml_cuda_get_physical_device(ctx->device), &dxgi_free, &dxgi_budget)) {
-            *total = std::min(*total, dxgi_budget);
-            *free  = std::min(*free,  dxgi_free);
-            if (*free > *total) {
-                *free = *total;
+        {
+            size_t dxgi_free = 0;
+            size_t dxgi_budget = 0;
+            if (ggml_cuda_dxgi_get_memory(ggml_cuda_get_physical_device(ctx->device), &dxgi_free, &dxgi_budget)) {
+                *total = std::min(*total, dxgi_budget);
+                *free  = std::min(*free,  dxgi_free);
+                if (*free > *total) {
+                    *free = *total;
+                }
             }
         }
-    }
 #endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
+    }
 
     if (cached == nullptr && *free < *total) {
         *free += std::min(pool.bytes, *total - *free);
@@ -7002,11 +7249,17 @@ static void ggml_backend_cuda_set_buffer_cache_limit(ggml_backend_dev_t dev, siz
     auto * ctx = static_cast<ggml_backend_cuda_device_context *>(dev->context);
     auto & pool = ggml_cuda_reusable_buffer_pool(ctx->device);
     std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.device_id = ctx->device;
     pool.limit = std::min(limit, pool.default_limit);
     if (pool.bytes > pool.limit) {
         ggml_cuda_set_device(ctx->device);
         pool.trim(pool.limit);
     }
+}
+
+static void ggml_backend_cuda_set_arena_size(ggml_backend_dev_t dev, size_t size) {
+    auto * ctx = static_cast<ggml_backend_cuda_device_context *>(dev->context);
+    ggml_cuda_arena_pool(ctx->device).init(ctx->device, size);
 }
 
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
@@ -7859,6 +8112,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_set_buffer_cache_limit") == 0) {
         return (void *) ggml_backend_cuda_set_buffer_cache_limit;
+    }
+    if (strcmp(name, "ggml_backend_set_arena_size") == 0) {
+        return (void *) ggml_backend_cuda_set_arena_size;
     }
     if (strcmp(name, "ggml_backend_try_alloc_buffer_from_cache") == 0) {
         return (void *) ggml_backend_cuda_try_alloc_buffer_from_cache;
