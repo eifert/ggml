@@ -328,6 +328,18 @@ struct ggml_cuda_vram_arena {
             }
         }
         if (best_idx == SIZE_MAX) {
+            size_t largest = 0;
+            for (const auto & blk : free_list) {
+                if (blk.size > largest) {
+                    largest = blk.size;
+                }
+            }
+            GGML_LOG_DEBUG("%s: vram arena alloc failed for %.2f MiB (free=%.2f MiB, largest_contiguous=%.2f MiB, blocks=%zu)\n",
+                GGML_CUDA_NAME,
+                aligned / (1024.0 * 1024.0),
+                (total_size - used_size) / (1024.0 * 1024.0),
+                largest / (1024.0 * 1024.0),
+                free_list.size());
             return nullptr;
         }
         const size_t offset = free_list[best_idx].offset;
@@ -1620,14 +1632,15 @@ static ggml_backend_buffer_t ggml_backend_cuda_alloc_buffer(ggml_backend_buffer_
 
     ggml_cuda_set_device(buft_ctx->device);
 
-    void * dev_ptr = size > 0 ? ggml_cuda_take_reusable_buffer(buft_ctx->device, size, cache_only) : nullptr;
+    const bool arena_active = ggml_cuda_arena_pool(buft_ctx->device).active();
+    void * dev_ptr = (size > 0 && !arena_active) ? ggml_cuda_take_reusable_buffer(buft_ctx->device, size, cache_only) : nullptr;
     if (cache_only && dev_ptr == nullptr) {
         return nullptr;
     }
-    const bool reusable = size <= ggml_cuda_reusable_buffers::default_limit &&
+    const bool reusable = !arena_active && size <= ggml_cuda_reusable_buffers::default_limit &&
         (dev_ptr != nullptr || ggml_cuda_reuse_buffers_enabled(buft_ctx->device));
 #if defined(_WIN32) && !defined(GGML_USE_MUSA)
-    const bool did_alloc = dev_ptr == nullptr && size > 0 && !ggml_cuda_arena_pool(buft_ctx->device).active();
+    const bool did_alloc = dev_ptr == nullptr && size > 0 && !arena_active;
     const size_t nonlocal_before = did_alloc ? ggml_cuda_dxgi_nonlocal_used(buft_ctx->device) : 0;
 #endif
     cudaError_t err = dev_ptr != nullptr ? cudaSuccess : ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
@@ -7179,9 +7192,9 @@ static void ggml_backend_cuda_get_buffer_cache_memory(ggml_backend_dev_t dev, si
     if (cached != nullptr) {
         *cached = pool.bytes;
     }
-    size_t arena_free = 0, arena_total = 0;
-    if (ggml_cuda_arena_pool(ctx->device).query_memory(&arena_free, &arena_total, nullptr)) {
-        *free  = arena_free;
+    size_t arena_free = 0, arena_total = 0, largest_free = 0;
+    if (ggml_cuda_arena_pool(ctx->device).query_memory(&arena_free, &arena_total, &largest_free)) {
+        *free  = largest_free;
         *total = arena_total;
     } else {
         ggml_cuda_set_device(ctx->device);
