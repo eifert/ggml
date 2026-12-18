@@ -7170,18 +7170,36 @@ static void ggml_cuda_dxgi_log_spillover(int device, const char * tag, size_t re
 }
 
 static void ggml_cuda_dxgi_log_snapshot(int device, const char * tag) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
     size_t local_used = 0, local_budget = 0, nonlocal_used = 0, nonlocal_budget = 0;
     if (!ggml_cuda_dxgi_query_usage(ggml_cuda_get_physical_device(device), &local_used, &local_budget, &nonlocal_used, &nonlocal_budget)) {
         return;
     }
-    constexpr size_t threshold = 256ULL * 1024 * 1024;
-    if (nonlocal_used >= threshold) {
-        const size_t local_free = local_budget > local_used ? (local_budget - local_used) : 0;
-        GGML_LOG_WARN(GGML_CUDA_NAME "[%d] WDDM shared-mem snapshot (%s): shared %.2f / %.2f MiB, dedicated %.2f / %.2f MiB (free %.2f MiB)\n",
-                      device, tag,
-                      nonlocal_used / 1024.0 / 1024.0, nonlocal_budget / 1024.0 / 1024.0,
-                      local_used / 1024.0 / 1024.0, local_budget / 1024.0 / 1024.0, local_free / 1024.0 / 1024.0);
+    constexpr size_t threshold       = 256ULL * 1024 * 1024;
+    constexpr size_t delta_threshold = 64ULL * 1024 * 1024;
+    static std::mutex snapshot_mutex;
+    static size_t last_logged[GGML_CUDA_MAX_DEVICES] = {};
+    {
+        std::lock_guard<std::mutex> lock(snapshot_mutex);
+        size_t & last = last_logged[device];
+        if (nonlocal_used < threshold) {
+            last = 0;
+            return;
+        }
+        if (last != 0 &&
+            nonlocal_used < last + delta_threshold &&
+            nonlocal_used + delta_threshold > last) {
+            return;
+        }
+        last = nonlocal_used;
     }
+    const size_t local_free = local_budget > local_used ? (local_budget - local_used) : 0;
+    GGML_LOG_DEBUG(GGML_CUDA_NAME "[%d] WDDM shared-mem snapshot (%s): shared %.2f / %.2f MiB, dedicated %.2f / %.2f MiB (free %.2f MiB)\n",
+                   device, tag,
+                   nonlocal_used / 1024.0 / 1024.0, nonlocal_budget / 1024.0 / 1024.0,
+                   local_used / 1024.0 / 1024.0, local_budget / 1024.0 / 1024.0, local_free / 1024.0 / 1024.0);
 }
 #endif // defined(_WIN32) && !defined(GGML_USE_MUSA)
 
