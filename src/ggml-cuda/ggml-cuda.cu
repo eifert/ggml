@@ -1633,7 +1633,16 @@ static ggml_backend_buffer_t ggml_backend_cuda_alloc_buffer(ggml_backend_buffer_
     ggml_cuda_set_device(buft_ctx->device);
 
     const bool arena_active = ggml_cuda_arena_pool(buft_ctx->device).active();
-    void * dev_ptr = (size > 0 && !arena_active) ? ggml_cuda_take_reusable_buffer(buft_ctx->device, size, cache_only) : nullptr;
+    void * dev_ptr = nullptr;
+    if (size > 0) {
+        if (arena_active) {
+            if (cache_only) {
+                dev_ptr = ggml_cuda_arena_pool(buft_ctx->device).alloc(size);
+            }
+        } else {
+            dev_ptr = ggml_cuda_take_reusable_buffer(buft_ctx->device, size, cache_only);
+        }
+    }
     if (cache_only && dev_ptr == nullptr) {
         return nullptr;
     }
